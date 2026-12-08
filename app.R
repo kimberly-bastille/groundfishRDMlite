@@ -455,8 +455,69 @@ server <- function(input, output, session){
     if (isTRUE(input$totCatchAll)) applied$all <- TRUE
   }, ignoreInit = TRUE)
 
-  plot_outputs <- shiny::reactive({
+  #' @title Point labels for the scatter plots
+  #' @description SQ is always labeled. When specific policies have been
+  #'   applied (rather than "Display all"), those policies are labeled too.
+  #' @param policy_name Vector of policy names from the plotted data.
+  #' @return Character vector of labels, NA where no label should be drawn.
+  point_label <- function(policy_name) {
+    policy_name <- as.character(policy_name)
+    selected <- if (isTRUE(applied$all)) character(0) else applied$policies
+    ifelse(policy_name == "SQ" | policy_name %in% selected, policy_name, NA_character_)
+  }
+
+  #' @title Per-iteration summaries, built once per session
+  #' @description Every figure starts from the same few aggregations of the
+  #'   long results table (filter to "all modes", sum across seasons within a
+  #'   policy and iteration). They are done here once, when outputs() is first
+  #'   read, instead of inside each figure on every "Apply selection". Applying
+  #'   a selection then only filters these small tables (about one row per
+  #'   policy x iteration x species).
+  #' @return A list:
+  #'   policies -- every policy_name in the results;
+  #'   mort  -- policy_name, species, iteration, Value: total mortality
+  #'            (harvest + dead discards) in metric tons;
+  #'   harv  -- policy_name, iteration, species, mode, harv_mort: harvest
+  #'            weight in metric tons;
+  #'   cv    -- policy_name, iteration, CV: compensating variation in dollars;
+  #'   trips -- policy_name, iteration, trips: number of directed trips.
+  iter_tables <- shiny::reactive({
     dat <- outputs()
+    all_modes <- dat %>% dplyr::filter(mode == "all modes")
+    
+    mort <- all_modes %>%
+      dplyr::filter(metric %in% c("tot_keep_cod_weight_lb_new", "tot_discmort_cod_weight_lb_new",
+                                  "tot_keep_hadd_weight_lb_new", "tot_discmort_hadd_weight_lb_new")) %>%
+      dplyr::mutate(species = stringr::str_extract(metric, "cod|hadd")) %>%
+      dplyr::group_by(policy_name, species, iteration) %>%
+      dplyr::summarise(Value = sum(as.numeric(value)), .groups = "drop") %>%
+      dplyr::mutate(Value = Value * lb_to_mt())
+    
+    harv <- all_modes %>%
+      dplyr::filter(metric %in% c("tot_keep_cod_weight_lb_new", "tot_keep_hadd_weight_lb_new")) %>%
+      dplyr::mutate(species = stringr::str_extract(metric, "cod|hadd")) %>%
+      dplyr::group_by(policy_name, iteration, species, mode) %>%
+      dplyr::summarise(harv_mort = sum(as.numeric(value)) * lb_to_mt(), .groups = "drop")
+    
+    cv <- all_modes %>%
+      dplyr::filter(metric == "CV") %>%
+      dplyr::group_by(policy_name, iteration) %>%
+      dplyr::summarise(CV = sum(as.numeric(value)), .groups = "drop")
+    
+    trips <- all_modes %>%
+      dplyr::filter(metric == "n_trips_alt") %>%
+      dplyr::group_by(policy_name, iteration) %>%
+      dplyr::summarise(trips = sum(as.numeric(value), na.rm = TRUE), .groups = "drop")
+    
+    list(policies = unique(stats::na.omit(as.character(dat$policy_name))),
+         mort = mort, harv = harv, cv = cv, trips = trips)
+  })
+  
+  #' @title The per-iteration tables, filtered to the applied selection
+  #' @description Same filter as before (policy_name in the applied list), but
+  #'   applied to the small summary tables rather than the full results.
+  plot_tables <- shiny::reactive({
+    tabs <- iter_tables()
 
     if (!isTRUE(applied$all)) {
       shiny::validate(
@@ -465,16 +526,18 @@ server <- function(input, output, session){
           "Select one or more policy alternatives and click 'Apply selection', or check 'Display all policy alternatives'."
         )
       )
-
-      dat <- dat %>%
-        dplyr::filter(policy_name %in% applied$policies)
-      
       shiny::validate(
-        shiny::need(nrow(dat) > 0, "No matching policy alternatives were found.")
+        shiny::need(any(applied$policies %in% tabs$policies),
+                    "No matching policy alternatives were found.")
       )
+      
+      for (nm in c("mort", "harv", "cv", "trips")) {
+        tabs[[nm]] <- tabs[[nm]] %>%
+          dplyr::filter(policy_name %in% applied$policies)
+      }
     }
     
-    dat
+    tabs
   })
   
   # Reference points and unit conversion...
@@ -733,14 +796,7 @@ server <- function(input, output, session){
   
   output$totCatch <- plotly::renderPlotly({
     
-    catch_agg<- plot_outputs() %>%
-      dplyr::filter(metric %in% c("tot_keep_cod_weight_lb_new", "tot_discmort_cod_weight_lb_new",
-                                  "tot_keep_hadd_weight_lb_new", "tot_discmort_hadd_weight_lb_new"),
-                    mode == "all modes") %>%
-      dplyr::mutate(species = stringr::str_extract(metric, "cod|hadd")) %>%
-      dplyr::group_by(policy_name, species, iteration) %>%
-      dplyr::summarise(Value = sum(as.numeric(value))) %>%
-      dplyr::mutate(Value = Value * lb_to_mt()) %>%
+    catch_agg<- plot_tables()$mort %>%
       dplyr::mutate(under_acl = dplyr::case_when(species == "cod" & Value <= cod_acl() ~ 1, TRUE ~ 0),
                     under_acl = dplyr::case_when(species == "hadd" & Value <= had_acl() ~ 1, TRUE ~ under_acl)) %>%
       dplyr::group_by(policy_name, species) %>%
@@ -772,7 +828,7 @@ server <- function(input, output, session){
                       "<br>% under cod ACL: ", round(under_acl_cod, 1),
                       "<br>% under haddock ACL: ", round(under_acl_hadd, 1))), size=1.5, color="#003087") +
       ggplot2::geom_text(
-        ggplot2::aes(label = ifelse(policy_name == "SQ", "SQ", NA_character_)),
+        ggplot2::aes(label = point_label(policy_name)),
         nudge_y = 1.5,
         size = 3,
         na.rm = TRUE
@@ -893,10 +949,10 @@ server <- function(input, output, session){
   ################################################################################
   ################################################################################
   
-  # The six blocks below follow one template: guard on the checkbox group, then
-  # render a scatter of a performance measure against mortality for one
-  # species. Each block recomputes the same per-model median mortality table
-  # independently, so a change to that calculation must be made in all six.
+  # The blocks below follow one template: guard on the checkbox group, then
+  # render a figure of a performance measure. The per-iteration sums they start
+  # from are built once in iter_tables(); a change to how mortality, harvest,
+  # CV or trips are summed across seasons is made there, not in each figure.
   
   
   # CV is compensating variation: dollars per choice occasion associated
@@ -916,24 +972,12 @@ server <- function(input, output, session){
     req(any("CV" == input$fig))
     
     
-    welfare <- plot_outputs() %>%
-      dplyr::filter(metric == "CV", mode == "all modes") %>%
-      dplyr::group_by(policy_name, iteration) %>%
-      dplyr::summarise(value = sum(as.numeric(value)), .groups = "drop") %>%
-      dplyr::mutate(CV = value)
+    welfare <- plot_tables()$cv
     
-    catch<- plot_outputs() %>%
-      dplyr::filter(metric %in% c("tot_keep_cod_weight_lb_new", "tot_discmort_cod_weight_lb_new",
-                                  "tot_keep_hadd_weight_lb_new", "tot_discmort_hadd_weight_lb_new"),
-                    mode == "all modes") %>%
-      dplyr::mutate(species = stringr::str_extract(metric, "cod|hadd")) %>%
-      dplyr::group_by(policy_name, species, iteration) %>%
-      dplyr::summarise(Value = sum(as.numeric(value))) %>%
-      dplyr::mutate(Value = Value * lb_to_mt()) %>%
-      dplyr::group_by(policy_name, iteration, species) %>%
-      dplyr::summarise(Value =round(median(Value),0)) %>%
+    catch<- plot_tables()$mort %>%
+      dplyr::mutate(Value = round(Value, 0)) %>%
       tidyr::pivot_wider(names_from = species, values_from = Value) %>%
-      dplyr::left_join(welfare) %>%
+      dplyr::left_join(welfare, by = c("policy_name", "iteration")) %>%
       dplyr::group_by(policy_name) %>%
       dplyr::summarise(`CV($M)` = median(CV)/1000000,
                        cod = median(cod),
@@ -945,7 +989,7 @@ server <- function(input, output, session){
                                    "<br>CV ($M): ", round(`CV($M)`, 2),
                                    "<br>Cod mortality (mt): ", cod)), size=1.5, color="#003087") +
       ggplot2::geom_text(
-        ggplot2::aes(label = ifelse(policy_name == "SQ", "SQ", NA_character_)),
+        ggplot2::aes(label = point_label(policy_name)),
         nudge_y = .5,
         size = 3,
         na.rm = TRUE
@@ -1162,21 +1206,10 @@ server <- function(input, output, session){
     req(any("CV" == input$fig))
     
     
-    welfare <- plot_outputs() %>%
-      dplyr::filter(metric == "CV", mode == "all modes") %>%
-      dplyr::group_by(policy_name, iteration) %>%
-      dplyr::summarise(CV = sum(as.numeric(value)), .groups = "drop")
+    welfare <- plot_tables()$cv
     
-    catch<- plot_outputs() %>%
-      dplyr::filter(metric %in% c("tot_keep_cod_weight_lb_new", "tot_discmort_cod_weight_lb_new",
-                                  "tot_keep_hadd_weight_lb_new", "tot_discmort_hadd_weight_lb_new"),
-                    mode == "all modes") %>%
-      dplyr::mutate(species = stringr::str_extract(metric, "cod|hadd")) %>%
-      dplyr::group_by(policy_name, species, iteration) %>%
-      dplyr::summarise(Value = sum(as.numeric(value))) %>%
-      dplyr::mutate(Value = Value * lb_to_mt()) %>%
-      dplyr::group_by(policy_name, iteration, species) %>%
-      dplyr::summarise(Value =round(median(Value),0)) %>%
+    catch<- plot_tables()$mort %>%
+      dplyr::mutate(Value = round(Value, 0)) %>%
       tidyr::pivot_wider(names_from = species, values_from = Value) %>%
       dplyr::left_join(welfare, by = c("policy_name", "iteration")) %>%
       dplyr::group_by(policy_name) %>%
@@ -1190,7 +1223,7 @@ server <- function(input, output, session){
                                    "<br>CV ($M): ", round(`CV($M)`, 2),
                                    "<br>Haddock mortality (mt): ", hadd)), size=1.5, color="#003087") +
       ggplot2::geom_text(
-        ggplot2::aes(label = ifelse(policy_name == "SQ", "SQ", NA_character_)),
+        ggplot2::aes(label = point_label(policy_name)),
         nudge_y = .5,
         size = 3,
         na.rm = TRUE
@@ -1403,26 +1436,12 @@ server <- function(input, output, session){
   
   output$harvmortPlot <- plotly::renderPlotly({
     req(any("Harvest" == input$fig))
-    harvmort <-  plot_outputs() %>%
-      dplyr::filter(metric %in% c("tot_keep_cod_weight_lb_new", "tot_keep_hadd_weight_lb_new"),
-                    mode == "all modes") %>%
-      dplyr::mutate(species = stringr::str_extract(metric, "cod|hadd")) %>%
-      dplyr::group_by(policy_name, iteration, species, mode) %>%
-      dplyr::summarise(harv_mort = sum(as.numeric(value)) * lb_to_mt(), .groups = "drop")
+    harvmort <- plot_tables()$harv
     
-    catch<- plot_outputs() %>%
-      dplyr::filter(metric %in% c("tot_keep_cod_weight_lb_new", "tot_discmort_cod_weight_lb_new",
-                                  "tot_keep_hadd_weight_lb_new", "tot_discmort_hadd_weight_lb_new"),
-                    mode == "all modes") %>%
-      dplyr::mutate(species = stringr::str_extract(metric, "cod|hadd")) %>%
-      dplyr::group_by(policy_name, species, iteration) %>%
-      dplyr::summarise(Value = sum(as.numeric(value))) %>%
-      dplyr::mutate(Value = Value * lb_to_mt()) %>%
-      dplyr::group_by(policy_name, iteration, species) %>%
-      dplyr::summarise(tot_mort =round(median(Value),0)) %>%
-      dplyr::ungroup() %>%
-      
-      dplyr::left_join(harvmort) %>%
+    catch<- plot_tables()$mort %>%
+      dplyr::mutate(tot_mort = round(Value, 0)) %>%
+      dplyr::select(policy_name, iteration, species, tot_mort) %>%
+      dplyr::left_join(harvmort, by = c("policy_name", "iteration", "species")) %>%
       dplyr::mutate(harvmort_ratio = harv_mort/tot_mort) %>%
       dplyr::select(policy_name, mode, species, iteration, harvmort_ratio) %>%
       tidyr::pivot_wider(names_from = species, values_from = c(harvmort_ratio)) %>%
@@ -1448,7 +1467,7 @@ server <- function(input, output, session){
         color = "#003087"
       ) +
       ggplot2::geom_text(
-        ggplot2::aes(label = ifelse(policy_name == "SQ", "SQ", NA_character_)),
+        ggplot2::aes(label = point_label(policy_name)),
         nudge_y = .02,
         size = 3,
         na.rm = TRUE
@@ -1568,10 +1587,7 @@ server <- function(input, output, session){
   output$tripsPlot <- plotly::renderPlotly({
     req(any("Trips" == input$fig))
     
-    trips_draws <- plot_outputs() %>%
-      dplyr::filter(metric == "n_trips_alt", mode == "all modes") %>%
-      dplyr::group_by(policy_name, iteration) %>%
-      dplyr::summarise(trips = sum(as.numeric(value), na.rm = TRUE), .groups = "drop")
+    trips_draws <- plot_tables()$trips
     
     trip_summary <- trips_draws %>%
       dplyr::group_by(policy_name) %>%
