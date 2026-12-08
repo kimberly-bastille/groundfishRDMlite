@@ -125,7 +125,6 @@ ui <- fluidPage(
              p("Use the selector to filter policies and hover over plot points for policy-specific projections." , 
                shiny::tags$br(),"When included in the selection, the status quo (SQ; no change in regulations) is labeled in each plot."), 
              p("Unless noted, values are medians across 101 simulation iterations." , 
-  shiny::tags$br(),'The projected trips plot also shows the 2.5th–97.5th percentile range.', 
   shiny::tags$br(), '"% under ACL" is the share of iterations in which mortality was below the species’ sub-ACL.'), 
 
              shiny::tags$p(
@@ -456,14 +455,14 @@ server <- function(input, output, session){
   }, ignoreInit = TRUE)
 
   #' @title Point labels for the scatter plots
-  #' @description SQ is always labeled. When specific policies have been
-  #'   applied (rather than "Display all"), those policies are labeled too.
+  #' @description Only the status quo (SQ) is labeled, whenever it is in the
+  #'   plotted data. Selected policies are not labeled; hover a point to see
+  #'   its policy name.
   #' @param policy_name Vector of policy names from the plotted data.
   #' @return Character vector of labels, NA where no label should be drawn.
   point_label <- function(policy_name) {
     policy_name <- as.character(policy_name)
-    selected <- if (isTRUE(applied$all)) character(0) else applied$policies
-    ifelse(policy_name == "SQ" | policy_name %in% selected, policy_name, NA_character_)
+    ifelse(policy_name == "SQ", policy_name, NA_character_)
   }
 
   #' @title Per-iteration summaries, built once per session
