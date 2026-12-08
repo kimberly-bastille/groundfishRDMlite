@@ -153,7 +153,13 @@ ui <- fluidPage(
             shiny::div(
               class = "help-block",
               style = "margin-top: 0; margin-bottom: 20;",
-              "Selecting alternatives turns off “Show all policy alternatives”."
+              "Selecting alternatives turns off “Display all policy alternatives”. Click “Apply selection” to update the figures."
+            ),
+            # Figures only change when this button is clicked, so picking several
+            # policies from the list doesn't redraw the plots after each one.
+            shiny::div(
+              style = "margin-bottom: 20px;",
+              actionButton("applyPolicies", "Apply selection")
             ),
             plotly::plotlyOutput("totCatch", width = "1100px", height = "650px"),
              
@@ -432,19 +438,36 @@ server <- function(input, output, session){
     }
   }, ignoreInit = TRUE)
   
+  # The policy filter the figures actually use. It changes only when the user
+  # clicks "Apply selection" (or re-checks "Display all policy alternatives"),
+  # not every time a policy is added to or removed from the list.
+  applied <- shiny::reactiveValues(all = TRUE, policies = character(0))
+
+  shiny::observeEvent(input$applyPolicies, {
+    applied$all      <- isTRUE(input$totCatchAll)
+    applied$policies <- input$totCatchPolicies
+  })
+
+  # Re-checking "Display all" is a deliberate choice, so it takes effect
+  # immediately. Unchecking it (which happens automatically when a policy is
+  # picked) waits for "Apply selection".
+  shiny::observeEvent(input$totCatchAll, {
+    if (isTRUE(input$totCatchAll)) applied$all <- TRUE
+  }, ignoreInit = TRUE)
+
   plot_outputs <- shiny::reactive({
     dat <- outputs()
-    
-    if (!isTRUE(input$totCatchAll)) {
+
+    if (!isTRUE(applied$all)) {
       shiny::validate(
         shiny::need(
-          length(input$totCatchPolicies) > 0,
-          "Select one or more policy alternatives, or check 'Show all policy alternatives'."
+          length(applied$policies) > 0,
+          "Select one or more policy alternatives and click 'Apply selection', or check 'Display all policy alternatives'."
         )
       )
-      
+
       dat <- dat %>%
-        dplyr::filter(policy_name %in% input$totCatchPolicies)
+        dplyr::filter(policy_name %in% applied$policies)
       
       shiny::validate(
         shiny::need(nrow(dat) > 0, "No matching policy alternatives were found.")
@@ -623,8 +646,6 @@ server <- function(input, output, session){
     final_table <- seasons %>%
       dplyr::left_join(bags, by = c("model", "mode")) %>%
       dplyr::left_join(minsizes, by = c("model", "mode")) %>%
-      # Match on the normalized key so "KB-test" (saved_regs) joins to
-      # "KB_test" (output files); the displayed name comes from saved_regs.
       dplyr::mutate(join_key = policy_key(model)) %>%
       dplyr::left_join(catch_agg, by = "join_key") %>%
       dplyr::select(model, mode, codseason, codbag, codlen, hadseason, hadbag, hadlen, Value_cod, Value_hadd, under_acl_cod, under_acl_hadd) %>%
@@ -740,7 +761,7 @@ server <- function(input, output, session){
     x_range <- x_range + c(-x_pad, x_pad)
     y_range <- y_range + c(-y_pad, y_pad)
     
-    show_all_policies <- isTRUE(input$totCatchAll)
+    show_all_policies <- isTRUE(applied$all)
     
     p<- catch_agg %>%
       ggplot2::ggplot(ggplot2::aes(x = `Cod Mortality`, y = `Haddock Mortality`))+
