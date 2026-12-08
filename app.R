@@ -204,7 +204,7 @@ ui <- fluidPage(
     
     tabPanel( "Regulation Selection",
               div(
-                "Use this page to set the regulations for the policy you would like to simulate. Fishing year 2026 regulations are pre-loaded.",
+                "Use this page to set the regulations for the policy you would like to simulate. Status Quo regulations are pre-loaded.",
                 style = "color: black; font-weight: normal; margin-bottom: 20px; margin-top: 20px;"
               ),
               shiny::textInput(
